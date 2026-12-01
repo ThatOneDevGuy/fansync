@@ -6,7 +6,7 @@
 //! plus the entry's name, and handles are turned back into paths with
 //! open_by_handle_at.
 
-use crate::engine::{ENTRY, REC, SELF};
+use crate::engine::{ENTRY, REC, SELF, coarsen, covered};
 use crate::sys::{DT_DIR, DT_UNKNOWN};
 use crate::{dlog, log, sys, vlog};
 use std::collections::HashMap;
@@ -30,38 +30,51 @@ pub enum Ev {
     /// A file whose link count changed, or that is multiply linked: its
     /// inode number on the pair's filesystem. All its names get synced.
     Links(usize, u64),
-    /// Events were dropped (by the kernel, or because too many changes
-    /// piled up), so only a full pass is safe. Says why.
+    /// The kernel dropped events, so only a full pass is safe. Says why.
     Overflow(&'static str),
 }
 
 /// Changes waiting for the main thread, merged as they come in: one entry
 /// per changed path however many events it gets, so while the main thread is
 /// busy with a long pass, memory grows with the number of different paths
-/// changed (up to `MAX_QUEUED`), not with the number of events.
+/// changed, not with the number of events. Beyond `max_queued()` paths, the
+/// busiest pair's are merged into their directories.
 #[derive(Default)]
 struct Batch {
-    dirty: HashMap<(usize, Vec<u8>), u8>,
+    /// Changed paths, per pair.
+    dirty: HashMap<usize, HashMap<Vec<u8>, u8>>,
     moves: Vec<(usize, Vec<u8>, Vec<u8>)>,
     links: std::collections::HashSet<(usize, u64)>,
     overflow: Option<&'static str>,
 }
 
-/// Beyond this many queued paths, a full pass is cheaper to track.
-pub const MAX_QUEUED: usize = 1_000_000;
+/// Beyond this many queued paths, they're merged into their directories.
+/// (FANSYNC_MAX_QUEUED sets another limit, for tests.)
+pub fn max_queued() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("FANSYNC_MAX_QUEUED").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000_000))
+}
 /// Renames beyond this many are still synced, just not mirrored as renames.
 pub const MAX_MOVES: usize = 100_000;
 
 impl Batch {
-    fn add(&mut self, ev: Ev) {
+    /// Notes in `merged` the pairs whose paths had to be merged into
+    /// directories, and how many entries they have left.
+    fn add(&mut self, ev: Ev, limit: usize, merged: &mut Vec<(usize, usize)>) {
         if self.overflow.is_some() {
             return;
         }
         match ev {
             Ev::Dirty(p, rel, f) => {
-                *self.dirty.entry((p, rel)).or_insert(0) |= f;
-                if self.dirty.len() > MAX_QUEUED {
-                    *self = Batch { overflow: Some("too many changed paths piled up"), ..Batch::default() };
+                let q = self.dirty.entry(p).or_default();
+                // Inside a directory that gets synced whole anyway (one just
+                // created or moved in, filling up).
+                if covered(q, &rel) {
+                    return;
+                }
+                *q.entry(rel).or_insert(0) |= f;
+                if self.queued() > limit {
+                    self.shrink(limit, merged);
                 }
             }
             Ev::Move(p, old, new) => {
@@ -76,6 +89,28 @@ impl Batch {
         }
     }
 
+    fn queued(&self) -> usize {
+        self.dirty.values().map(|q| q.len()).sum()
+    }
+
+    /// Down to half the limit, merging the busiest pair's paths into their
+    /// directories first: syncing those costs about what a burst of changes
+    /// there costs anyway, and the other pairs keep their exact paths.
+    fn shrink(&mut self, limit: usize, merged: &mut Vec<(usize, usize)>) {
+        let goal = limit / 2;
+        while self.queued() > goal {
+            let excess = self.queued() - goal;
+            let Some((&p, q)) = self.dirty.iter_mut().max_by_key(|(_, q)| q.len()) else { return };
+            let before = q.len();
+            coarsen(q, before.saturating_sub(excess));
+            merged.retain(|&(m, _)| m != p);
+            merged.push((p, q.len()));
+            if q.len() >= before {
+                return;
+            }
+        }
+    }
+
     /// Renames stay in order; everything else is order-independent.
     fn into_events(self) -> Vec<Ev> {
         if let Some(why) = self.overflow {
@@ -83,7 +118,7 @@ impl Batch {
         }
         let mut v: Vec<Ev> = self.moves.into_iter().map(|(p, o, n)| Ev::Move(p, o, n)).collect();
         v.extend(self.links.into_iter().map(|(p, i)| Ev::Links(p, i)));
-        v.extend(self.dirty.into_iter().map(|((p, r), f)| Ev::Dirty(p, r, f)));
+        v.extend(self.dirty.into_iter().flat_map(|(p, q)| q.into_iter().map(move |(r, f)| Ev::Dirty(p, r, f))));
         v
     }
 }
@@ -92,6 +127,8 @@ impl Batch {
 pub struct Sink {
     batch: Arc<Mutex<Batch>>,
     wake: SyncSender<()>,
+    /// Pair names, for messages.
+    names: Vec<String>,
 }
 
 /// The main thread's end of the queue.
@@ -100,20 +137,28 @@ pub struct Events {
     wake: Receiver<()>,
 }
 
-pub fn queue() -> (Sink, Events) {
+pub fn queue(names: Vec<String>) -> (Sink, Events) {
     let batch = Arc::new(Mutex::new(Batch::default()));
     let (tx, rx) = mpsc::sync_channel(1);
-    (Sink { batch: batch.clone(), wake: tx }, Events { batch, wake: rx })
+    (Sink { batch: batch.clone(), wake: tx, names }, Events { batch, wake: rx })
 }
 
 impl Sink {
     /// Queues events; false once the main thread is gone.
     fn push(&self, evs: Vec<Ev>) -> bool {
+        let limit = max_queued();
+        let mut merged = Vec::new();
         let mut b = self.batch.lock().unwrap();
         for ev in evs {
-            b.add(ev);
+            b.add(ev, limit, &mut merged);
         }
         drop(b);
+        for (p, n) in merged {
+            let name = self.names.get(p).map_or("?", |s| s.as_str());
+            log!(
+                "note: {name}: more than {limit} changed paths piled up; merged them into their directories ({n} to sync)"
+            );
+        }
         !matches!(self.wake.try_send(()), Err(TrySendError::Disconnected(_)))
     }
 }

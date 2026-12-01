@@ -52,6 +52,9 @@ grep -q "isn't permitted\|indexing source" /tmp/fansync-watch/log; result $((1 -
 section "safety"
 tests/safety-test.sh > /tmp/s.out 2>&1; grep "^FAIL" /tmp/s.out; result $(grep -c "^FAIL" /tmp/s.out) "safety-test: $(grep -c '^ok' /tmp/s.out) ok"
 
+section "bursts beyond the queue limit"
+tests/queue-limit-test.sh > /tmp/q.out 2>&1; grep "^FAIL" -A4 /tmp/q.out; result $(grep -c "^FAIL" /tmp/q.out) "queue-limit-test: $(grep -c '^ok' /tmp/q.out) ok"
+
 fi
 
 if want btrfs; then

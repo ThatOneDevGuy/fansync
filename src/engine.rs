@@ -36,6 +36,9 @@ const ESCALATED: u8 = 4;
 /// From the watcher: the entry was created, deleted or renamed, which
 /// changed its directory too.
 pub const ENTRY: u8 = 8;
+/// Incremental-sync flag: sync this directory's entries, one level deep
+/// (what queued changes inside it are merged into when too many pile up).
+pub const LIST: u8 = 16;
 
 /// Copy chunk per syscall; also how often a copy checks for Ctrl-C.
 const CHUNK: u64 = 64 << 20;
@@ -399,7 +402,7 @@ impl Engine {
             ps.inodes.clear();
             *ps.hardlinks.lock().unwrap() = LinkMap::default();
         }
-        run.sync_root(true);
+        run.sync_root(REC);
         run.finish_hardlinks();
         run.restore_dir_times();
         Ok(run.outcome())
@@ -456,6 +459,79 @@ pub fn collapse(mut v: Vec<(Vec<u8>, u8)>) -> Vec<(Vec<u8>, u8)> {
         out.push((rel, f));
     }
     out
+}
+
+/// Whether a directory above `rel` (the root included) is queued to be
+/// synced with everything below it, which covers `rel` too.
+pub fn covered(q: &HashMap<Vec<u8>, u8>, rel: &[u8]) -> bool {
+    let rec = |p: &[u8]| q.get(p).is_some_and(|f| f & REC != 0);
+    !rel.is_empty() && (rec(b"") || rel.iter().enumerate().any(|(i, &c)| c == b'/' && rec(&rel[..i])))
+}
+
+fn parent_of(rel: &[u8]) -> &[u8] {
+    &rel[..rel.iter().rposition(|&c| c == b'/').unwrap_or(0)]
+}
+
+/// Shrinks a queue of changed paths to at most `target` entries (if it can)
+/// by merging entries into their directories, so a burst of changes keeps
+/// the queue bounded and costs a sync of the directories it touched rather
+/// than a full pass. Directories with the most queued entries go first.
+///
+/// An entry for a path alone merges into a listing of its directory (LIST,
+/// one level deep). An entry that already reaches deeper (a listing or a
+/// whole subtree, REC) can only merge into its directory's whole subtree,
+/// so those are merged only when merging paths alone isn't enough.
+pub fn coarsen(q: &mut HashMap<Vec<u8>, u8>, target: usize) {
+    let drop_covered = |q: &mut HashMap<Vec<u8>, u8>| {
+        let gone: Vec<Vec<u8>> = q.keys().filter(|k| covered(q, k)).cloned().collect();
+        for k in gone {
+            q.remove(&k);
+        }
+    };
+    drop_covered(q);
+    for deep in [false, true] {
+        while q.len() > target {
+            let movable = |k: &[u8], f: u8| !k.is_empty() && (deep || f & (REC | LIST) == 0);
+            let mut kids: HashMap<&[u8], usize> = HashMap::new();
+            for (k, &f) in q.iter() {
+                if movable(k, f) {
+                    *kids.entry(parent_of(k)).or_default() += 1;
+                }
+            }
+            let mut dirs: Vec<(&[u8], usize)> = kids.into_iter().collect();
+            dirs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            // Merge the fullest directories until that's enough. When no
+            // directory has two entries, merging doesn't help: in the end,
+            // move everything up a level, where entries may meet.
+            let scattered = dirs.first().is_none_or(|d| d.1 < 2);
+            if scattered && (!deep || dirs.is_empty()) {
+                break;
+            }
+            let mut pick: HashSet<Vec<u8>> = HashSet::new();
+            let (excess, mut gain) = (q.len() - target, 0);
+            for &(d, n) in &dirs {
+                if (n < 2 && !scattered) || (gain >= excess && !pick.is_empty()) {
+                    break;
+                }
+                pick.insert(d.to_vec());
+                gain += n - 1;
+            }
+            let moved: Vec<(Vec<u8>, u8)> = q
+                .iter()
+                .filter(|&(k, &f)| movable(k, f) && pick.contains(parent_of(k)))
+                .map(|(k, &f)| (k.clone(), f))
+                .collect();
+            for (k, f) in moved {
+                q.remove(&k);
+                let e = q.entry(parent_of(&k).to_vec()).or_insert(0);
+                *e |= if f & (REC | LIST) != 0 { REC } else { LIST };
+                if *e & REC != 0 {
+                    *e &= !LIST;
+                }
+            }
+            drop_covered(q);
+        }
+    }
 }
 
 /// Path order where "/" sorts before every other byte, so "a/b" comes
@@ -793,7 +869,8 @@ impl<'a> Run<'a> {
 
     // ---- tree walk ----------------------------------------------------
 
-    fn sync_root(&self, recurse: bool) {
+    /// `flags`: REC syncs the whole tree, LIST the root's own entries.
+    fn sync_root(&self, flags: u8) {
         // Possible when the source has no trailing slash and excludes itself.
         if self.filter.excluded_path(b"", true) {
             return;
@@ -808,8 +885,8 @@ impl<'a> Run<'a> {
             self.e.stats.created.fetch_add(1, Relaxed);
             self.emit(&Item::new(b'c', b'd'), b"", "");
         }
-        if recurse {
-            self.sync_dir_contents(sfd, dfd, b"");
+        if flags & (REC | LIST) != 0 {
+            self.sync_dir_contents(sfd, dfd, b"", flags & REC != 0);
         }
         if let Some(d) = dfd {
             match sys::fstat(d) {
@@ -827,7 +904,8 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn sync_dir_contents(&self, sfd: RawFd, dfd: Option<RawFd>, rel: &[u8]) {
+    /// Syncs a directory's entries, and with `deep` everything below them.
+    fn sync_dir_contents(&self, sfd: RawFd, dfd: Option<RawFd>, rel: &[u8], deep: bool) {
         if self.stopped() {
             return;
         }
@@ -869,7 +947,7 @@ impl<'a> Run<'a> {
                 return;
             }
             let present = dfd.is_some() && dst.contains_key(&ent.name);
-            self.sync_entry(sfd, dfd, &ent.name, &crel, Some(present), !known, true);
+            self.sync_entry(sfd, dfd, &ent.name, &crel, Some(present), !known, deep);
         });
     }
 
@@ -1007,7 +1085,7 @@ impl<'a> Run<'a> {
                 Ok(sfd) if !sys::on_mount(sfd.as_raw_fd(), self.src_mnt) => {
                     vlog!("{}: not going into {}/, something is mounted there", self.ps.pair.name, show(rel));
                 }
-                Ok(sfd) => self.sync_dir_contents(sfd.as_raw_fd(), dfd.as_ref().map(|d| d.as_raw_fd()), rel),
+                Ok(sfd) => self.sync_dir_contents(sfd.as_raw_fd(), dfd.as_ref().map(|d| d.as_raw_fd()), rel, true),
                 Err(e) => self.src_error(rel, "open directory", &e),
             }
         }
@@ -2104,7 +2182,7 @@ impl<'a> Run<'a> {
             return;
         }
         if rel.is_empty() {
-            return self.sync_root(flags & REC != 0);
+            return self.sync_root(flags);
         }
         if self.filter.parent_excluded(rel) {
             return;
@@ -2142,7 +2220,11 @@ impl<'a> Run<'a> {
                     self.recheck_links(rel, Some((st.dev, st.ino)));
                 }
                 if !self.filter.excluded(rel, st.is_dir()) {
-                    self.sync_stat(sd, Some(dd), &cname, &st, rel, None, flags & REC != 0);
+                    let created = self.sync_stat(sd, Some(dd), &cname, &st, rel, None, flags & REC != 0);
+                    // A directory that was just created was copied whole.
+                    if flags & (LIST | REC) == LIST && st.is_dir() && !created {
+                        self.list_dir(sd, dd, &cname, &st, rel);
+                    }
                 }
             }
             Err(e) if matches!(sys::errno(&e), libc::ENOENT | libc::ENOTDIR) => {
@@ -2156,6 +2238,25 @@ impl<'a> Run<'a> {
             }
             Err(e) => self.src_error(rel, "stat", &e),
         }
+    }
+
+    /// Syncs the entries of existing directory `rel`, one level deep.
+    fn list_dir(&self, sd: RawFd, dd: RawFd, name: &CStr, st: &Stat, rel: &[u8]) {
+        if st.dev != self.src_dev {
+            return;
+        }
+        let sfd = match sys::open_dir(sd, name) {
+            Ok(fd) if sys::on_mount(fd.as_raw_fd(), self.src_mnt) => fd,
+            Ok(_) => return,
+            Err(e) => return self.src_error(rel, "open directory", &e),
+        };
+        let dfd = match sys::open_dir(dd, name) {
+            Ok(fd) => fd,
+            Err(e) => return self.error(rel, "open destination directory", &e),
+        };
+        // Its metadata is synced already: put its mtime back afterwards.
+        self.touch(rel);
+        self.sync_dir_contents(sfd.as_raw_fd(), Some(dfd.as_raw_fd()), rel, false);
     }
 
     /// The destination lacks a parent directory of a changed path, so sync
@@ -2256,5 +2357,118 @@ mod tests {
     fn root_covers_all() {
         let v = vec![(b"x".to_vec(), SELF), (b"".to_vec(), REC)];
         assert_eq!(collapse(v).len(), 1);
+    }
+
+    fn queue(entries: &[(&str, u8)]) -> HashMap<Vec<u8>, u8> {
+        let mut q = HashMap::new();
+        for (p, f) in entries {
+            *q.entry(p.as_bytes().to_vec()).or_insert(0) |= f;
+        }
+        q
+    }
+
+    fn sorted(q: &HashMap<Vec<u8>, u8>) -> Vec<(String, u8)> {
+        let mut v: Vec<_> = q.iter().map(|(p, f)| (String::from_utf8(p.clone()).unwrap(), *f)).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn covered_by_a_subtree_above() {
+        let q = queue(&[("new", REC), ("old", SELF | ENTRY)]);
+        assert!(covered(&q, b"new/a/b"));
+        assert!(!covered(&q, b"new"));
+        assert!(!covered(&q, b"newer/x"));
+        assert!(!covered(&q, b"old/x"));
+        assert!(covered(&queue(&[("", REC)]), b"x"));
+        assert!(!covered(&queue(&[("", LIST)]), b"x"));
+    }
+
+    #[test]
+    fn coarsen_merges_the_fullest_directories() {
+        let mut e: Vec<(String, u8)> = (0..50).map(|i| (format!("busy/f{i}"), SELF | ENTRY)).collect();
+        e.extend((0..30).map(|i| (format!("also/busy/g{i}"), SELF)));
+        e.extend([("quiet/one".into(), SELF), ("deep/a/b/c".into(), SELF), ("tree".into(), REC | ENTRY)]);
+        e.push(("tree/inside".into(), SELF));
+        let mut q = queue(&e.iter().map(|(p, f)| (p.as_str(), *f)).collect::<Vec<_>>());
+        coarsen(&mut q, 10);
+        assert_eq!(
+            sorted(&q),
+            vec![
+                ("also/busy".into(), LIST),
+                ("busy".into(), LIST),
+                ("deep/a/b/c".into(), SELF),
+                ("quiet/one".into(), SELF),
+                ("tree".into(), REC | ENTRY),
+            ]
+        );
+    }
+
+    #[test]
+    fn coarsen_moves_scattered_paths_up() {
+        // One change in each of many directories: no directory has two, so
+        // they move up a level, where they meet.
+        let e: Vec<String> = (0..20).map(|i| format!("top/d{i}/f")).collect();
+        let mut q = queue(&e.iter().map(|p| (p.as_str(), SELF)).collect::<Vec<_>>());
+        coarsen(&mut q, 5);
+        // Each top/dN becomes a listing, and listings merge only into a
+        // whole subtree: a listing of top wouldn't reach top/dN/f.
+        assert_eq!(sorted(&q), vec![("top".into(), REC)]);
+    }
+
+    #[test]
+    fn coarsen_never_turns_depth_into_a_listing() {
+        let mut q = queue(&[("a/b", LIST), ("a/c", LIST), ("a/d/e", SELF), ("x/y", SELF)]);
+        coarsen(&mut q, 3);
+        assert_eq!(sorted(&q), vec![("a".into(), REC), ("x/y".into(), SELF)]);
+        // Paths alone go first, so listings stay where they are if that's
+        // enough.
+        let mut q = queue(&[("a/b", LIST), ("a/c", LIST), ("a/d/e", SELF), ("a/d/f", SELF), ("x/y", SELF)]);
+        coarsen(&mut q, 4);
+        assert_eq!(
+            sorted(&q),
+            vec![("a/b".into(), LIST), ("a/c".into(), LIST), ("a/d".into(), LIST), ("x/y".into(), SELF)]
+        );
+    }
+
+    #[test]
+    fn coarsen_keeps_subtrees_whole() {
+        // New directories (REC) merge only into a subtree of their parent,
+        // never a mere listing of it.
+        let e: Vec<String> = (0..20).map(|i| format!("objs/n{i}")).collect();
+        let mut v: Vec<(&str, u8)> = e.iter().map(|p| (p.as_str(), REC)).collect();
+        v.push(("src/main.c", SELF));
+        let mut q = queue(&v);
+        coarsen(&mut q, 3);
+        assert_eq!(sorted(&q), vec![("objs".into(), REC), ("src/main.c".into(), SELF)]);
+        // And whatever is below a subtree is dropped as covered.
+        let mut q = queue(&[("a", REC), ("a/x", SELF), ("a/y/z", SELF), ("b", SELF)]);
+        coarsen(&mut q, 10);
+        assert_eq!(sorted(&q), vec![("a".into(), REC), ("b".into(), SELF)]);
+    }
+
+    /// cargo test --release -- --ignored coarsen_speed --nocapture
+    #[test]
+    #[ignore]
+    fn coarsen_speed() {
+        // A million new files in 2000 directories of a deep tree, plus
+        // scattered changes elsewhere.
+        let mut q = HashMap::new();
+        for i in 0..1_000_000u32 {
+            q.insert(format!("data/proj{}/build/out/d{}/file{i}.o", i % 7, i % 2000).into_bytes(), SELF | ENTRY);
+        }
+        for i in 0..20_000u32 {
+            q.insert(format!("home/u/docs/{}/{}/n{i}", i % 300, i % 17).into_bytes(), SELF);
+        }
+        let t = std::time::Instant::now();
+        coarsen(&mut q, 500_000);
+        eprintln!("1.02M paths -> {} in {:?}", q.len(), t.elapsed());
+    }
+
+    #[test]
+    fn coarsen_ends_at_the_root() {
+        let mut q = queue(&[("a", REC), ("b", REC), ("c/d", SELF)]);
+        coarsen(&mut q, 1);
+        assert_eq!(sorted(&q), vec![("".into(), REC)]);
     }
 }

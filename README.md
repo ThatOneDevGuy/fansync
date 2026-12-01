@@ -150,8 +150,14 @@ On a 9.6 GB, 205k-entry tree (warm cache, NVMe):
 - **Periodic full passes** (`rescan`, every 6 h by default) catch anything
   events can't report. Writes through `mmap` only show up when the file is
   closed (`FAN_CLOSE_WRITE`).
-- **Queue overflow:** without CAP_SYS_ADMIN the event queue is limited. If it
-  overflows, a full pass runs.
+- **Bursts of changes:** changes wait in a queue while a pass runs, one
+  entry per changed path. Inside a new directory that will be copied whole,
+  changes take no room. Beyond a million paths, the busiest pair's are
+  merged into their directories, which then get their entries checked, so a
+  burst of millions of files costs a sync of the directories it touched,
+  and the other pairs keep their exact paths. Only the kernel's own queue
+  overflowing means a full pass of everything watched; as root it's
+  unlimited, and without CAP_SYS_ADMIN it holds 16384 events.
 - **Busy large files:** a file that took T to copy isn't copied again for
   10×T, so a VM image that is written constantly gets at most a ~10% duty
   cycle.
@@ -245,7 +251,7 @@ file (a few dozen bytes each). With a quarter of the files hard-linked,
 that's at most about 100–150 MB per million files. It stays flat however
 long fansync runs: the records are rebuilt by each full pass, changes
 waiting to be synced are merged per path and capped at a million paths
-(beyond that, a full pass runs instead), and memory freed after a pass is
+(beyond that, into their directories), and memory freed after a pass is
 handed back to the system.
 
 ## Monitoring
@@ -280,12 +286,13 @@ only exits on its own with `--exit-on-error` (code 11).
 ## Tests
 
 ```sh
-cargo test                        # filter matching, path ordering, parsing
+cargo test                        # filter matching, path ordering, queue merging, parsing
 tests/vs-rsync.sh                 # same results as rsync for 19 filter/delete cases
 tests/patterns-vs-rsync.py        # same matches as rsync for 76 awkward patterns ([[:digit:]], \, **, ...)
 unshare -Urm tests/watch-test.sh  # watch mode, 26 scenarios on a tmpfs source
 unshare -Urm tests/fuzz-watch.sh  # random concurrent changes while watching, then an exact comparison
 unshare -Urm tests/safety-test.sh # unmounted/empty source, mounts in the destination, ...
+unshare -Urm tests/queue-limit-test.sh  # bursts beyond the queue limit: merged, no full pass
 tests/mktree.py DIR && fansync --once SRC/ DST/ && tests/treecmp.py SRC DST
 tests/vm.sh tests/vm-tests.sh     # all of it as real root in a QEMU VM, plus ext4, btrfs subvolumes
                                   # and failing drives (device-mapper)

@@ -3,9 +3,9 @@
 //! safety net).
 
 use crate::Settings;
-use crate::engine::{ENTRY, Engine, Outcome, PairState, SELF, Snap, Stats};
+use crate::engine::{ENTRY, Engine, Outcome, PairState, SELF, Snap, Stats, coarsen, covered};
 use crate::util::{dur, size};
-use crate::watch::{self, Ev, Events, MAX_MOVES, MAX_QUEUED, Watcher};
+use crate::watch::{self, Ev, Events, MAX_MOVES, Watcher, max_queued};
 use crate::{log, vlog};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -18,8 +18,6 @@ use std::time::{Duration, Instant, SystemTime};
 /// so a constantly written VM image or database gets at most a ~10% duty
 /// cycle instead of being copied over and over.
 const COOL_FACTOR: u32 = 10;
-/// Beyond this many queued paths, a full pass is cheaper to track.
-const MAX_DIRTY: usize = MAX_QUEUED;
 
 /// rsync's exit code for "error in file I/O": a pass failed as a whole.
 const EXIT_FAILED: i32 = 11;
@@ -235,7 +233,7 @@ pub fn run(eng: &Engine, states: &[PairState], set: &Settings) -> i32 {
         match Watcher::new(&srcs, n) {
             Ok(w) => {
                 watched = w.watched.clone();
-                let (sink, r) = watch::queue();
+                let (sink, r) = watch::queue(states.iter().map(|s| s.pair.name.clone()).collect());
                 let stop = eng.stop.clone();
                 std::thread::Builder::new()
                     .name("fanotify".into())
@@ -388,15 +386,14 @@ fn absorb(
                 } else {
                     queue(p, &cool[i], rel, f, now);
                 }
-                if p.dirty.len() > MAX_DIRTY {
+                if p.dirty.len() > max_queued() {
+                    coarsen(&mut p.dirty, max_queued() / 2);
                     log!(
-                        "{}: more than {MAX_DIRTY} changed paths queued; doing a full pass instead",
-                        states[i].pair.name
+                        "note: {}: more than {} changed paths queued; merged them into their directories ({} to sync)",
+                        states[i].pair.name,
+                        max_queued(),
+                        p.dirty.len()
                     );
-                    p.dirty = HashMap::new();
-                    p.moves = Vec::new();
-                    p.links = HashSet::new();
-                    p.full(now, " (many changes)");
                 }
             }
             Ev::Links(i, ino) => {
@@ -514,6 +511,11 @@ fn process(
 
 /// Queues a changed path, or holds it back while it is cooling down.
 fn queue(p: &mut Pending, cool: &HashMap<Vec<u8>, Instant>, rel: Vec<u8>, f: u8, now: Instant) {
+    // Inside a directory that gets synced whole anyway.
+    if covered(&p.dirty, &rel) {
+        p.mark(now);
+        return;
+    }
     if let Some(&until) = cool.get(&rel)
         && until > now
     {
