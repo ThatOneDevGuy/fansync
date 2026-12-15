@@ -23,7 +23,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Incremental-sync flag: the entry itself changed.
@@ -40,6 +40,16 @@ pub const ENTRY: u8 = 8;
 /// (what queued changes inside it are merged into when too many pile up).
 pub const LIST: u8 = 16;
 
+/// Files at least this big look for data they share on the source with
+/// files already copied, to clone it instead of writing it again.
+const CLONE_MIN: u64 = 4 << 10;
+/// How many of a file's extents are looked up (biggest first), and how many
+/// files sharing them without an up-to-date copy are tried.
+const CLONE_LOOKUPS: usize = 4;
+const CLONE_CANDIDATES: usize = 8;
+const CLONE_UNKNOWN: u8 = 0;
+const CLONE_YES: u8 = 1;
+const CLONE_NO: u8 = 2;
 /// Copy chunk per syscall; also how often a copy checks for Ctrl-C.
 const CHUNK: u64 = 64 << 20;
 /// In-place updates read this much of both files at a time...
@@ -68,6 +78,9 @@ pub struct Opts {
     /// Update existing files at least this big in place (0 = never).
     pub inplace_min: u64,
     pub drop_cache: bool,
+    /// Make data the source shares between files (reflinks) shared in the
+    /// destination too, where both filesystems allow it.
+    pub clone: bool,
 }
 
 macro_rules! stats {
@@ -84,7 +97,7 @@ macro_rules! stats {
         }
     };
 }
-stats!(scanned, copied, bytes, created, deleted, meta, linked, moved, vanished, errors);
+stats!(scanned, copied, bytes, cloned, created, deleted, meta, linked, moved, vanished, errors);
 
 impl Snap {
     pub fn changes(&self) -> u64 {
@@ -93,7 +106,9 @@ impl Snap {
 
     pub fn summary(&self) -> String {
         let mut s = vec![format!("{} checked", self.scanned)];
-        if self.copied > 0 {
+        if self.copied > 0 && self.cloned > 0 {
+            s.push(format!("{} copied ({} written, {} cloned)", self.copied, size(self.bytes), size(self.cloned)));
+        } else if self.copied > 0 {
             s.push(format!("{} copied ({} written)", self.copied, size(self.bytes)));
         }
         for (n, what) in [
@@ -262,8 +277,13 @@ impl InoIndex {
 struct BtrfsNames {
     /// The source directory's path inside its subvolume: "" or "a/b/".
     prefix: Vec<u8>,
+    /// The subvolume's id.
+    root: u64,
     /// Directory paths looked up in this pass, by inode.
     dirs: Mutex<HashMap<u64, Vec<u8>>>,
+    /// The files in the subvolume that use a data extent, by the extent's
+    /// address: looked up in this pass (see `Run::clone_shared`).
+    users: Mutex<HashMap<u64, Arc<[u64]>>>,
 }
 
 impl BtrfsNames {
@@ -276,7 +296,8 @@ impl BtrfsNames {
         let ino = sys::fstat(src).ok()?.ino;
         let prefix = sys::btrfs_dir_path(src, ino).ok()?;
         sys::btrfs_links(src, ino).ok()?;
-        Some(BtrfsNames { prefix, dirs: Mutex::new(HashMap::new()) })
+        let root = sys::btrfs_root_id(src).ok()?;
+        Some(BtrfsNames { prefix, root, dirs: Mutex::new(HashMap::new()), users: Mutex::new(HashMap::new()) })
     }
 
     /// The names of inode `ino` inside the pair that aren't excluded, and
@@ -314,6 +335,19 @@ impl BtrfsNames {
     }
 }
 
+/// A copy in progress, see `Run::copying`.
+struct Copying<'a> {
+    run: &'a Run<'a>,
+    ino: u64,
+}
+
+impl Drop for Copying<'_> {
+    fn drop(&mut self) {
+        self.run.copying.lock().unwrap().remove(&self.ino);
+        self.run.copied.notify_all();
+    }
+}
+
 /// What is known about one multiply-linked source file.
 struct Group {
     paths: Vec<Box<[u8]>>,
@@ -329,6 +363,8 @@ pub struct PairState {
     dst_dev: AtomicU64,
     copy_mode: AtomicU8,
     tmpfile: AtomicBool,
+    /// Whether the destination can clone data: CLONE_UNKNOWN until tried.
+    clone: AtomicU8,
     /// Source files with several links: (dev, ino) -> paths seen.
     hardlinks: Mutex<LinkMap>,
     inodes: InoIndex,
@@ -342,6 +378,7 @@ impl PairState {
             dst_dev: AtomicU64::new(0),
             copy_mode: AtomicU8::new(MODE_CFR),
             tmpfile: AtomicBool::new(true),
+            clone: AtomicU8::new(CLONE_UNKNOWN),
             hardlinks: Mutex::new(LinkMap::default()),
             inodes: InoIndex::new(),
         }
@@ -534,6 +571,27 @@ pub fn coarsen(q: &mut HashMap<Vec<u8>, u8>, target: usize) {
     }
 }
 
+/// The parts of ranges `a` that aren't in ranges `b` (both sorted and
+/// disjoint).
+fn without(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(mut s, e) in a {
+        for &(bs, be) in b {
+            if be <= s || bs >= e {
+                continue;
+            }
+            if bs > s {
+                out.push((s, bs));
+            }
+            s = s.max(be);
+        }
+        if s < e {
+            out.push((s, e));
+        }
+    }
+    out
+}
+
 /// Path order where "/" sorts before every other byte, so "a/b" comes
 /// between "a" and "a-b".
 fn cmp_path(a: &[u8], b: &[u8]) -> Ordering {
@@ -695,7 +753,8 @@ struct Run<'a> {
     abort: AtomicBool,
     abort_why: Mutex<Option<String>>,
     links_unknown: AtomicBool,
-    /// On btrfs, an inode's names are looked up instead of searched for.
+    /// On btrfs, an inode's names are looked up instead of searched for,
+    /// and so are the files sharing a file's data.
     btrfs: Option<BtrfsNames>,
     /// Multiply-linked files met in this pass, synced together at the end.
     hl: Mutex<Links>,
@@ -705,6 +764,13 @@ struct Run<'a> {
     escalate: Mutex<HashSet<Vec<u8>>>,
     slow: Mutex<Vec<(Vec<u8>, Duration)>>,
     redo: Mutex<Vec<Vec<u8>>>,
+    /// Copies in progress that may share data with others: source inode ->
+    /// order started (see `copying`).
+    copying: Mutex<HashMap<u64, u64>>,
+    copied: Condvar,
+    started: AtomicU64,
+    /// Source files copied in this pass that share data with others.
+    sharing: Mutex<HashSet<u64>>,
 }
 
 impl<'a> Run<'a> {
@@ -763,7 +829,17 @@ impl<'a> Run<'a> {
         }
         let src_mnt = sys::mount_id(src_root.as_raw_fd()).ok();
         let dst_mnt = dst_root.as_ref().and_then(|d| sys::mount_id(d.as_raw_fd()).ok());
-        let btrfs = if e.opts.hard_links { BtrfsNames::new(src_root.as_raw_fd()) } else { None };
+        let btrfs = BtrfsNames::new(src_root.as_raw_fd());
+        if e.opts.clone
+            && !e.opts.dry_run
+            && btrfs.is_some()
+            && let Some(d) = &dst_root
+            && ps.clone.load(Relaxed) == CLONE_UNKNOWN
+        {
+            let yes = sys::can_clone(d.as_raw_fd());
+            dlog!("{}: the destination {} clone data", ps.pair.name, if yes { "can" } else { "can't" });
+            ps.clone.store(if yes { CLONE_YES } else { CLONE_NO }, Relaxed);
+        }
         Ok(Run {
             e,
             ps,
@@ -785,6 +861,10 @@ impl<'a> Run<'a> {
             escalate: Mutex::new(HashSet::new()),
             slow: Mutex::new(Vec::new()),
             redo: Mutex::new(Vec::new()),
+            copying: Mutex::new(HashMap::new()),
+            copied: Condvar::new(),
+            started: AtomicU64::new(0),
+            sharing: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1191,6 +1271,7 @@ impl<'a> Run<'a> {
             return Err(Fail { what: "open", err: sys::err(libc::ENOENT), src: true });
         }
         sys::fadvise(sfd, libc::POSIX_FADV_SEQUENTIAL);
+        let _copying = self.copying(s.ino, s.size);
         let mut dst = dst;
         if let Some(d) = dst
             && d.is_dir()
@@ -1224,10 +1305,10 @@ impl<'a> Run<'a> {
             // interrupted, the partial file's mtime won't match and it gets
             // copied again next time.
             None => {
-                match sys::openat(dd, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600) {
+                match sys::openat(dd, name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600) {
                     Ok(dfile) => {
                         let dfd = dfile.as_raw_fd();
-                        let r = self.copy_data(sfd, dfd, s.size, sparse).and_then(|c| {
+                        let r = self.copy_data(sfd, s.ino, dfd, s.size, sparse).and_then(|c| {
                             self.finish_file(sfd, &s, dfd, rel)?;
                             Ok(c)
                         });
@@ -1256,7 +1337,7 @@ impl<'a> Run<'a> {
     fn replace(&self, sfd: RawFd, s: &Stat, dd: RawFd, name: &CStr, rel: &[u8], sparse: bool) -> Result<bool, Fail> {
         let (tmp, tname) = self.create_temp(dd).map_err(df("create temporary file"))?;
         let tfd = tmp.as_raw_fd();
-        let r = self.copy_data(sfd, tfd, s.size, sparse).and_then(|c| {
+        let r = self.copy_data(sfd, s.ino, tfd, s.size, sparse).and_then(|c| {
             self.finish_file(sfd, s, tfd, rel)?;
             self.done_with(sfd, tfd, s.size);
             self.install(dd, tfd, tname.as_deref(), name).map_err(df("rename into place"))?;
@@ -1274,7 +1355,7 @@ impl<'a> Run<'a> {
     /// fansync dies), else a hidden temporary name.
     fn create_temp(&self, dd: RawFd) -> io::Result<(OwnedFd, Option<CString>)> {
         if self.ps.tmpfile.load(Relaxed) {
-            match sys::openat(dd, c".", libc::O_WRONLY | libc::O_TMPFILE, 0o600) {
+            match sys::openat(dd, c".", libc::O_RDWR | libc::O_TMPFILE, 0o600) {
                 Ok(fd) => return Ok((fd, None)),
                 Err(e) if matches!(sys::errno(&e), libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL) => {
                     self.ps.tmpfile.store(false, Relaxed)
@@ -1284,7 +1365,7 @@ impl<'a> Run<'a> {
         }
         loop {
             let t = tmp_name();
-            match sys::openat(dd, &t, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600) {
+            match sys::openat(dd, &t, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW, 0o600) {
                 Ok(fd) => return Ok((fd, Some(t))),
                 Err(e) if sys::errno(&e) == libc::EEXIST => continue,
                 Err(e) => return Err(e),
@@ -1404,13 +1485,17 @@ impl<'a> Run<'a> {
         segs
     }
 
-    /// Copies the data of a file into an empty destination. Holes in the
-    /// source stay holes. Returns false if the source got shorter meanwhile.
-    fn copy_data(&self, sfd: RawFd, dfd: RawFd, size: u64, sparse: bool) -> Result<bool, Fail> {
-        if !sparse {
+    /// Copies the data of source file `ino` into an empty destination. Holes
+    /// in the source stay holes, and data the source shares with other
+    /// files is cloned from their copies where possible. Returns false if the
+    /// source got shorter meanwhile.
+    fn copy_data(&self, sfd: RawFd, ino: u64, dfd: RawFd, size: u64, sparse: bool) -> Result<bool, Fail> {
+        let cloned = self.clone_shared(ino, dfd, size);
+        if cloned.is_empty() && !sparse {
             return Ok(self.copy_range(sfd, dfd, 0, size)? == size);
         }
-        for (a, b) in self.data_segments(sfd, size) {
+        let segs = if sparse { self.data_segments(sfd, size) } else { vec![(0, size)] };
+        for (a, b) in without(&segs, &cloned) {
             let n = self.copy_range(sfd, dfd, a, b - a)?;
             if n < b - a {
                 sys::ftruncate(dfd, a + n).map_err(df("truncate"))?;
@@ -1418,7 +1503,198 @@ impl<'a> Run<'a> {
             }
         }
         sys::ftruncate(dfd, size).map_err(df("truncate"))?;
-        Ok(true)
+        if cloned.is_empty() {
+            return Ok(true);
+        }
+        // A clone is only as good as the copy it came from, which may not
+        // match (it could have changed since it was checked): compare with
+        // the source, and write whatever differs.
+        let (complete, written) = self.write_differences(sfd, dfd, &cloned, size, false)?;
+        let total: u64 = cloned.iter().map(|(a, b)| b - a).sum();
+        self.e.stats.cloned.fetch_add(total.saturating_sub(written), Relaxed);
+        if written > 0 {
+            vlog!("{}: {written} bytes cloned from another copy differed from the source", self.ps.pair.name);
+        }
+        Ok(complete)
+    }
+
+    /// Notes that source file `ino` is being copied, until the guard is
+    /// dropped: a file that shares its data and is copied at the same time
+    /// can wait for this copy and clone from it, instead of both being
+    /// written in full (siblings in one pass, say).
+    fn copying(&self, ino: u64, size: u64) -> Option<Copying<'_>> {
+        if self.btrfs.is_none() || size < CLONE_MIN || self.ps.clone.load(Relaxed) != CLONE_YES {
+            return None;
+        }
+        let n = self.started.fetch_add(1, Relaxed);
+        self.copying.lock().unwrap().insert(ino, n);
+        Some(Copying { run: self, ino })
+    }
+
+    /// Waits until the copy of `other` is done, if it's in progress and
+    /// started before the copy of `me`. (Waiting only for earlier copies
+    /// can't deadlock.) Returns whether it waited.
+    fn wait_for_copy(&self, other: u64, me: u64) -> bool {
+        let mut m = self.copying.lock().unwrap();
+        let Some(&mine) = m.get(&me) else { return false };
+        let mut waited = false;
+        while m.get(&other).is_some_and(|&n| n < mine) && !self.stopped() {
+            m = self.copied.wait_timeout(m, Duration::from_millis(500)).unwrap().0;
+            waited = true;
+        }
+        waited
+    }
+
+    /// Clones into `dfd` (a new, empty copy of source file `ino`) the data
+    /// the source shares with other files in the pair: copies made with
+    /// reflinks (cp, uv, ...) share their data on btrfs, and their copies in
+    /// the destination can share it too, instead of storing it again. Each
+    /// range is cloned from the destination copy of a file that refers to
+    /// the same data on the source, if that copy is up to date. Returns the
+    /// ranges cloned, sorted; the caller still checks their content.
+    fn clone_shared(&self, ino: u64, dfd: RawFd, size: u64) -> Vec<(u64, u64)> {
+        let Some(b) = &self.btrfs else { return Vec::new() };
+        if !self.e.opts.clone || size < CLONE_MIN || self.ps.clone.load(Relaxed) != CLONE_YES {
+            return Vec::new();
+        }
+        let src = self.src_root.as_raw_fd();
+        let Ok(mine) = sys::btrfs_extents(src, ino) else { return Vec::new() };
+        // Other files using the biggest extents: a reflinked copy shares
+        // every extent, so a few lookups find it.
+        let mut big: Vec<&sys::Extent> = mine.iter().collect();
+        big.sort_unstable_by_key(|e| std::cmp::Reverse(e.len));
+        let mut seen = HashSet::new();
+        big.retain(|e| seen.insert(e.disk));
+        let mut others: Vec<u64> = Vec::new();
+        let mut known = HashSet::new();
+        for e in big.iter().take(CLONE_LOOKUPS) {
+            others.extend(self.extent_users(b, e).iter().filter(|&&i| i != ino && known.insert(i)));
+        }
+        if others.is_empty() {
+            return Vec::new();
+        }
+        // Files copied in this pass first: those surely have a copy.
+        {
+            let mut sharing = self.sharing.lock().unwrap();
+            others.sort_by_key(|i| !sharing.contains(i));
+            if sharing.len() >= 1_000_000 {
+                sharing.clear();
+            }
+            sharing.insert(ino);
+        }
+        let bs = sys::block_size(dfd);
+        let want: u64 = mine.iter().map(|e| e.len).sum::<u64>().min(size);
+        let mut done: BTreeMap<u64, u64> = BTreeMap::new();
+        // Tries until everything is cloned, or several files didn't help.
+        let (mut got, mut misses) = (0, 0);
+        for other in others {
+            if misses >= CLONE_CANDIDATES || got >= want {
+                break;
+            }
+            misses += 1;
+            let copy = self.up_to_date_copy(b, other);
+            let copy = copy.or_else(|| self.wait_for_copy(other, ino).then(|| self.up_to_date_copy(b, other))?);
+            let Some((cfd, csize)) = copy else { continue };
+            let Ok(theirs) = sys::btrfs_extents(src, other) else { continue };
+            let mut by_disk: HashMap<u64, Vec<&sys::Extent>> = HashMap::new();
+            for t in &theirs {
+                by_disk.entry(t.disk).or_default().push(t);
+            }
+            for e in &mine {
+                for t in by_disk.get(&e.disk).into_iter().flatten() {
+                    // The part of the extent both files use.
+                    let (lo, hi) = (e.off.max(t.off), (e.off + e.len).min(t.off + t.len));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let (at, from) = (e.pos + (lo - e.off), t.pos + (lo - t.off));
+                    let mut n = (hi - lo).min(size.saturating_sub(at)).min(csize.saturating_sub(from));
+                    // Whole blocks, but for a last partial block that ends
+                    // both files.
+                    if n % bs != 0 && !(at + n == size && from + n == csize) {
+                        n -= n % bs;
+                    }
+                    if n == 0 || at % bs != 0 || from % bs != 0 {
+                        continue;
+                    }
+                    if done.range(..at + n).next_back().is_some_and(|(_, &end)| end > at) {
+                        continue;
+                    }
+                    match sys::clone_range(dfd, cfd.as_raw_fd(), from, n, at) {
+                        Ok(()) => {
+                            done.insert(at, at + n);
+                            got += n;
+                            misses = 0;
+                        }
+                        Err(err) if matches!(sys::errno(&err), libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS) => {
+                            dlog!("{}: the destination can't clone data ({err})", self.ps.pair.name);
+                            self.ps.clone.store(CLONE_NO, Relaxed);
+                            return done.into_iter().collect();
+                        }
+                        // Not this range (say, across mounts): it's copied.
+                        Err(err) => dlog!("{}: can't clone {n} bytes at {at}: {err}", self.ps.pair.name),
+                    }
+                }
+            }
+        }
+        done.into_iter().collect()
+    }
+
+    /// The files in the pair's subvolume that use data extent `e`.
+    fn extent_users(&self, b: &BtrfsNames, e: &sys::Extent) -> Arc<[u64]> {
+        if let Some(u) = b.users.lock().unwrap().get(&e.disk) {
+            return u.clone();
+        }
+        let src = self.src_root.as_raw_fd();
+        // An extent with a single reference has no other user (snapshots
+        // share it through the tree instead, and they aren't mirrored).
+        let users: Arc<[u64]> = if sys::btrfs_extent_refs(src, e.disk, e.disk_len).unwrap_or(0) < 2 {
+            Arc::from([])
+        } else {
+            let mut v: Vec<u64> = sys::btrfs_extent_users(src, e.disk)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&(_, root)| root == b.root)
+                .map(|(i, _)| i)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v.into()
+        };
+        let mut cache = b.users.lock().unwrap();
+        if cache.len() >= 100_000 {
+            cache.clear();
+        }
+        cache.insert(e.disk, users.clone());
+        users
+    }
+
+    /// The destination copy of source file `ino`, opened for reading, and
+    /// its size: if it has a name in the pair whose copy is up to date (same
+    /// size and mtime, the test for skipping a file).
+    fn up_to_date_copy(&self, b: &BtrfsNames, ino: u64) -> Option<(OwnedFd, u64)> {
+        let src = self.src_root.as_raw_fd();
+        let droot = self.dst_root.as_ref()?.as_raw_fd();
+        let (names, _) = b.names(src, ino, self.filter)?;
+        for rel in names {
+            let (dir, name) = split(&rel);
+            let Ok(cname) = sys::cstring(name) else { continue };
+            let Ok(sdir) = sys::open_beneath(src, dir, true) else { continue };
+            let Ok(s) = sys::fstatat(sdir.as_raw_fd(), &cname) else { continue };
+            if s.ino != ino || !s.is_reg() {
+                continue;
+            }
+            let Ok(ddir) = sys::open_beneath(droot, dir, false) else { continue };
+            let Ok(f) = sys::open_read(ddir.as_raw_fd(), &cname) else { continue };
+            if let Ok(d) = sys::fstat(f.as_raw_fd())
+                && d.is_reg()
+                && d.size == s.size
+                && d.mtime == s.mtime
+            {
+                return Some((f, d.size));
+            }
+        }
+        None
     }
 
     /// Updates an existing copy in place, reading both files and writing
@@ -1456,6 +1732,21 @@ impl<'a> Run<'a> {
                 segs.sort_unstable();
             }
         }
+        Ok(self.write_differences(sfd, dfd, &segs, old, sparse)?.0)
+    }
+
+    /// Compares source and destination over `segs` (the destination has data
+    /// up to `old`) and writes the blocks that differ. Returns false if the
+    /// source got shorter meanwhile, and the bytes written.
+    fn write_differences(
+        &self,
+        sfd: RawFd,
+        dfd: RawFd,
+        segs: &[(u64, u64)],
+        old: u64,
+        sparse: bool,
+    ) -> Result<(bool, u64), Fail> {
+        let mut written = 0u64;
         CMP_BUFS.with(|cell| {
             let mut bufs = cell.borrow_mut();
             if bufs.0.len() < CMP_CHUNK {
@@ -1463,7 +1754,7 @@ impl<'a> Run<'a> {
                 bufs.1.resize(CMP_CHUNK, 0);
             }
             let (sb, db) = &mut *bufs;
-            for &(a, b) in &segs {
+            for &(a, b) in segs {
                 let mut off = a;
                 while off < b {
                     if self.stopped() {
@@ -1498,16 +1789,17 @@ impl<'a> Run<'a> {
                             continue;
                         }
                         sys::pwrite_all(dfd, run, at).map_err(df("write"))?;
+                        written += run.len() as u64;
                         self.e.stats.bytes.fetch_add(run.len() as u64, Relaxed);
                     }
                     sys::fadvise_range(dfd, off, n as u64, libc::POSIX_FADV_DONTNEED);
                     if got < n {
-                        return Ok(false);
+                        return Ok((false, written));
                     }
                     off += n as u64;
                 }
             }
-            Ok(true)
+            Ok((true, written))
         })
     }
 
@@ -2351,6 +2643,16 @@ mod tests {
         ];
         let got: Vec<_> = collapse(v).into_iter().map(|(p, f)| (String::from_utf8(p).unwrap(), f)).collect();
         assert_eq!(got, vec![("a".into(), REC), ("a-b".into(), SELF), ("b".into(), SELF | REC)]);
+    }
+
+    #[test]
+    fn ranges_without_others() {
+        let a = [(0, 100), (200, 300)];
+        assert_eq!(without(&a, &[]), a.to_vec());
+        assert_eq!(without(&a, &[(0, 100), (200, 300)]), vec![]);
+        assert_eq!(without(&a, &[(10, 20), (50, 250)]), vec![(0, 10), (20, 50), (250, 300)]);
+        assert_eq!(without(&a, &[(100, 200)]), a.to_vec());
+        assert_eq!(without(&[(0, 4096)], &[(0, 1000), (3000, 5000)]), vec![(1000, 3000)]);
     }
 
     #[test]

@@ -527,6 +527,9 @@ pub fn is_btrfs(fd: RawFd) -> bool {
 // btrfs ioctls (include/uapi/linux/btrfs.h): _IOWR(0x94, nr, size).
 const BTRFS_IOC_TREE_SEARCH_V2: libc::c_ulong = 0xC070_9411;
 const BTRFS_IOC_INO_LOOKUP: libc::c_ulong = 0xD000_9412;
+const BTRFS_IOC_LOGICAL_INO_V2: libc::c_ulong = 0xC038_943B;
+// FICLONERANGE: _IOW(0x94, 13, struct file_clone_range).
+const FICLONERANGE: libc::c_ulong = 0x4020_940D;
 
 #[repr(C)]
 struct BtrfsSearchKey {
@@ -550,42 +553,39 @@ struct BtrfsInoLookup {
     name: [u8; 4080],
 }
 
-/// The path of directory `dir` inside the btrfs subvolume that `fd` is on:
-/// "" for the subvolume's root, otherwise "a/b/". Needs CAP_SYS_ADMIN.
-pub fn btrfs_dir_path(fd: RawFd, dir: u64) -> Res<Vec<u8>> {
-    let mut a = Box::new(BtrfsInoLookup { tree_id: 0, objectid: dir, name: [0; 4080] });
-    cvt(unsafe { libc::ioctl(fd, BTRFS_IOC_INO_LOOKUP, &mut *a as *mut BtrfsInoLookup) })?;
-    let n = a.name.iter().position(|&c| c == 0).unwrap_or(a.name.len());
-    let mut p = a.name[..n].to_vec();
-    if !p.is_empty() && !p.ends_with(b"/") {
-        p.push(b'/');
-    }
-    Ok(p)
+fn le64(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
 }
 
-/// Every name of inode `ino` in the btrfs subvolume that `fd` is on, as
-/// (directory inode, name): btrfs keeps a back reference for each link
-/// (INODE_REF items, and INODE_EXTREF ones for directories with very many
-/// links to one inode). Needs CAP_SYS_ADMIN.
-pub fn btrfs_links(fd: RawFd, ino: u64) -> Res<Vec<(u64, Vec<u8>)>> {
-    const INODE_REF: u32 = 12;
-    const INODE_EXTREF: u32 = 13;
+fn le16(b: &[u8], i: usize) -> usize {
+    u16::from_le_bytes(b[i..i + 2].try_into().unwrap()) as usize
+}
+
+/// Visits the items of btrfs tree `tree` (0: the subvolume `fd` is on) whose
+/// keys (objectid, type, offset) are from `min` to `max`, in order, until
+/// `each` returns false. Needs CAP_SYS_ADMIN.
+fn btrfs_search(
+    fd: RawFd,
+    tree: u64,
+    min: (u64, u32, u64),
+    max: (u64, u32, u64),
+    mut each: impl FnMut((u64, u32, u64), &[u8]) -> bool,
+) -> Res<()> {
     const KEY: usize = size_of::<BtrfsSearchKey>();
-    let mut out = Vec::new();
     let mut size = 64 * 1024;
-    let (mut min_type, mut min_offset) = (INODE_REF, 0u64);
+    let mut from = min;
     loop {
         let mut args = vec![0u64; (KEY + 8 + size).div_ceil(8)];
         let key = BtrfsSearchKey {
-            tree_id: 0,
-            min_objectid: ino,
-            max_objectid: ino,
-            min_offset,
-            max_offset: u64::MAX,
+            tree_id: tree,
+            min_objectid: from.0,
+            max_objectid: max.0,
+            min_offset: from.2,
+            max_offset: max.2,
             min_transid: 0,
             max_transid: u64::MAX,
-            min_type,
-            max_type: INODE_EXTREF,
+            min_type: from.1,
+            max_type: max.1,
             nr_items: u32::MAX,
             unused: [0; 9],
         };
@@ -601,35 +601,201 @@ pub fn btrfs_links(fd: RawFd, ino: u64) -> Res<Vec<(u64, Vec<u8>)>> {
         }
         let n = unsafe { (*(args.as_ptr() as *const BtrfsSearchKey)).nr_items };
         if n == 0 {
-            return Ok(out);
+            return Ok(());
         }
         let b = unsafe { std::slice::from_raw_parts((args.as_ptr() as *const u8).add(KEY + 8), size) };
-        let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-        let u16_at = |i: usize| u16::from_le_bytes(b[i..i + 2].try_into().unwrap()) as usize;
         let mut pos = 0;
-        let mut last = (min_type, min_offset);
+        let mut last = from;
         for _ in 0..n {
             // struct btrfs_ioctl_search_header: transid, objectid, offset, type, len.
-            let (offset, typ) = (u64_at(pos + 16), u32::from_le_bytes(b[pos + 24..pos + 28].try_into().unwrap()));
-            let len = u32::from_le_bytes(b[pos + 28..pos + 32].try_into().unwrap()) as usize;
-            let (mut i, end) = (pos + 32, pos + 32 + len);
-            while i < end {
-                // btrfs_inode_ref: index, name_len, name (the key's offset is
-                // the directory); btrfs_inode_extref: dir, index, name_len, name.
-                let (dir, hdr) = if typ == INODE_REF { (offset, 10) } else { (u64_at(i), 18) };
-                let nl = u16_at(i + hdr - 2);
-                out.push((dir, b[i + hdr..i + hdr + nl].to_vec()));
-                i += hdr + nl;
+            if pos + 32 > b.len() {
+                break;
             }
-            last = (typ, offset);
+            let k =
+                (le64(b, pos + 8), u32::from_le_bytes(b[pos + 24..pos + 28].try_into().unwrap()), le64(b, pos + 16));
+            let len = u32::from_le_bytes(b[pos + 28..pos + 32].try_into().unwrap()) as usize;
+            let end = (pos + 32 + len).min(b.len());
+            if !each(k, &b[pos + 32..end]) {
+                return Ok(());
+            }
+            last = k;
             pos = end;
         }
         // Go on after the last item found.
-        (min_type, min_offset) = match last {
-            (t, u64::MAX) if t >= INODE_EXTREF => return Ok(out),
-            (t, u64::MAX) => (t + 1, 0),
-            (t, o) => (t, o + 1),
+        from = match last {
+            (o, t, off) if off < u64::MAX => (o, t, off + 1),
+            (o, t, _) if t < u32::from(u8::MAX) => (o, t + 1, 0),
+            (o, _, _) if o < u64::MAX => (o + 1, 0, 0),
+            _ => return Ok(()),
         };
+        if from > max {
+            return Ok(());
+        }
+    }
+}
+
+fn ino_lookup(fd: RawFd, objectid: u64) -> Res<Box<BtrfsInoLookup>> {
+    let mut a = Box::new(BtrfsInoLookup { tree_id: 0, objectid, name: [0; 4080] });
+    cvt(unsafe { libc::ioctl(fd, BTRFS_IOC_INO_LOOKUP, &mut *a as *mut BtrfsInoLookup) })?;
+    Ok(a)
+}
+
+/// The id of the btrfs subvolume that `fd` is on.
+pub fn btrfs_root_id(fd: RawFd) -> Res<u64> {
+    // Asking about the subvolume's own root directory needs no privileges.
+    Ok(ino_lookup(fd, 256)?.tree_id)
+}
+
+/// The path of directory `dir` inside the btrfs subvolume that `fd` is on:
+/// "" for the subvolume's root, otherwise "a/b/". Needs CAP_SYS_ADMIN.
+pub fn btrfs_dir_path(fd: RawFd, dir: u64) -> Res<Vec<u8>> {
+    let a = ino_lookup(fd, dir)?;
+    let n = a.name.iter().position(|&c| c == 0).unwrap_or(a.name.len());
+    let mut p = a.name[..n].to_vec();
+    if !p.is_empty() && !p.ends_with(b"/") {
+        p.push(b'/');
+    }
+    Ok(p)
+}
+
+/// Every name of inode `ino` in the btrfs subvolume that `fd` is on, as
+/// (directory inode, name): btrfs keeps a back reference for each link
+/// (INODE_REF items, and INODE_EXTREF ones for directories with very many
+/// links to one inode). Needs CAP_SYS_ADMIN.
+pub fn btrfs_links(fd: RawFd, ino: u64) -> Res<Vec<(u64, Vec<u8>)>> {
+    const INODE_REF: u32 = 12;
+    const INODE_EXTREF: u32 = 13;
+    let mut out = Vec::new();
+    btrfs_search(fd, 0, (ino, INODE_REF, 0), (ino, INODE_EXTREF, u64::MAX), |(_, typ, offset), d| {
+        let mut i = 0;
+        while i < d.len() {
+            // btrfs_inode_ref: index, name_len, name (the key's offset is
+            // the directory); btrfs_inode_extref: dir, index, name_len, name.
+            let hdr = if typ == INODE_REF { 10 } else { 18 };
+            if i + hdr > d.len() {
+                break;
+            }
+            let dir = if typ == INODE_REF { offset } else { le64(d, i) };
+            let nl = le16(d, i + hdr - 2);
+            let Some(name) = d.get(i + hdr..i + hdr + nl) else { break };
+            out.push((dir, name.to_vec()));
+            i += hdr + nl;
+        }
+        true
+    })?;
+    Ok(out)
+}
+
+/// Part of a file's data, as btrfs stores it: an extent on disk (shared by
+/// every file that refers to it: reflinks, snapshots), of which the file
+/// uses `len` bytes from `off` on, at `pos` in the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extent {
+    pub pos: u64,
+    /// The extent's address on disk, and its size there.
+    pub disk: u64,
+    pub disk_len: u64,
+    /// Offset and length in the extent's data (uncompressed).
+    pub off: u64,
+    pub len: u64,
+}
+
+/// The data extents of file `ino` in the btrfs subvolume that `fd` is on:
+/// not inline data, holes or preallocated space. Needs CAP_SYS_ADMIN.
+pub fn btrfs_extents(fd: RawFd, ino: u64) -> Res<Vec<Extent>> {
+    const EXTENT_DATA: u32 = 108;
+    let mut out = Vec::new();
+    btrfs_search(fd, 0, (ino, EXTENT_DATA, 0), (ino, EXTENT_DATA, u64::MAX), |(_, _, pos), d| {
+        // btrfs_file_extent_item: generation, ram_bytes, compression,
+        // encryption, other_encoding (u16), type, then for regular extents
+        // disk_bytenr, disk_num_bytes, offset, num_bytes.
+        const REG: u8 = 1;
+        if d.len() >= 53 && d[20] == REG && d[17] == 0 && le16(d, 18) == 0 {
+            let disk = le64(d, 21);
+            if disk != 0 {
+                out.push(Extent { pos, disk, disk_len: le64(d, 29), off: le64(d, 37), len: le64(d, 45) });
+            }
+        }
+        true
+    })?;
+    Ok(out)
+}
+
+/// How many references the data extent at `disk` has: 1 means no other
+/// file refers to it (though snapshots may share it unchanged).
+pub fn btrfs_extent_refs(fd: RawFd, disk: u64, disk_len: u64) -> Res<u64> {
+    const EXTENT_TREE: u64 = 2;
+    const EXTENT_ITEM: u32 = 168;
+    let k = (disk, EXTENT_ITEM, disk_len);
+    let mut refs = 0;
+    btrfs_search(fd, EXTENT_TREE, k, k, |_, d| {
+        if d.len() >= 8 {
+            refs = le64(d, 0);
+        }
+        false
+    })?;
+    Ok(refs)
+}
+
+#[repr(C)]
+struct BtrfsLogicalIno {
+    logical: u64,
+    size: u64,
+    reserved: [u64; 3],
+    flags: u64,
+    inodes: u64,
+}
+
+/// The files that refer to the data extent at `disk`, in every subvolume
+/// and snapshot, as (inode, subvolume id); at most a few thousand. Needs
+/// CAP_SYS_ADMIN.
+pub fn btrfs_extent_users(fd: RawFd, disk: u64) -> Res<Vec<(u64, u64)>> {
+    const IGNORE_OFFSET: u64 = 1;
+    let mut buf = vec![0u64; 8192];
+    let mut a = BtrfsLogicalIno {
+        logical: disk,
+        size: (buf.len() * 8) as u64,
+        reserved: [0; 3],
+        flags: IGNORE_OFFSET,
+        inodes: buf.as_mut_ptr() as u64,
+    };
+    cvt(unsafe { libc::ioctl(fd, BTRFS_IOC_LOGICAL_INO_V2, &mut a as *mut BtrfsLogicalIno) })?;
+    // struct btrfs_data_container: bytes_left, bytes_missing, elem_cnt,
+    // elem_missed (u32 each), then (inode, offset, root) triples.
+    let cnt = ((buf[1] & 0xffff_ffff) as usize).min(buf.len() - 2);
+    Ok(buf[2..2 + cnt].as_chunks::<3>().0.iter().map(|v| (v[0], v[2])).collect())
+}
+
+/// Makes `len` bytes of `dst` at `dst_off` share the data of `src` at
+/// `src_off` (a reflink), where the filesystem can.
+pub fn clone_range(dst: RawFd, src: RawFd, src_off: u64, len: u64, dst_off: u64) -> Res<()> {
+    #[repr(C)]
+    struct FileCloneRange {
+        src_fd: i64,
+        src_offset: u64,
+        src_length: u64,
+        dest_offset: u64,
+    }
+    let a = FileCloneRange { src_fd: src as i64, src_offset: src_off, src_length: len, dest_offset: dst_off };
+    cvt(unsafe { libc::ioctl(dst, FICLONERANGE, &a as *const FileCloneRange) }).map(drop)
+}
+
+/// Whether the filesystem `dir` is on can clone data between files: tried
+/// with two empty unnamed files (true if that can't be tried).
+pub fn can_clone(dir: RawFd) -> bool {
+    let tmp = || openat(dir, c".", libc::O_RDWR | libc::O_TMPFILE, 0o600);
+    match (tmp(), tmp()) {
+        (Ok(a), Ok(b)) => clone_range(b.as_raw_fd(), a.as_raw_fd(), 0, 0, 0).is_ok(),
+        _ => true,
+    }
+}
+
+/// The filesystem's block size (what clones are aligned to).
+pub fn block_size(fd: RawFd) -> u64 {
+    let mut s = MaybeUninit::<libc::statfs>::uninit();
+    match cvt(unsafe { libc::fstatfs(fd, s.as_mut_ptr()) }) {
+        Ok(_) => (unsafe { s.assume_init() }.f_bsize as u64).max(512),
+        Err(_) => 4096,
     }
 }
 

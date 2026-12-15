@@ -3,7 +3,7 @@
 
 usage: fuzz.py ROOT SEED OPS
 """
-import os, random, shutil, sys
+import fcntl, os, random, shutil, sys
 
 root, seed, ops = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 rnd = random.Random(seed)
@@ -28,7 +28,7 @@ def name():
     return rnd.choice(['a', 'b', 'c', 'dir', 'file', 'x y', 'ü', '.h']) + str(rnd.randrange(30))
 
 def op():
-    k = rnd.randrange(16)
+    k = rnd.randrange(17)
     try:
         if k <= 2:  # create file
             p = os.path.join(anydir(), name())
@@ -93,6 +93,16 @@ def op():
             es = entries()
             if es:
                 os.utime(rnd.choice(es), ns=(rnd.randrange(10**18), rnd.randrange(10**18)), follow_symlinks=False)
+        elif k == 16:  # copy, sharing the data where the filesystem can (cp --reflink=auto)
+            fs = entries('f')
+            if fs:
+                src = rnd.choice(fs)
+                dst = os.path.join(anydir(), name())
+                with open(src, 'rb') as i, open(dst, 'wb') as o:
+                    try:
+                        fcntl.ioctl(o.fileno(), 0x40049409, i.fileno())  # FICLONE
+                    except OSError:
+                        shutil.copyfileobj(i, o)
     except (FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, OSError):
         pass
 

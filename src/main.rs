@@ -117,6 +117,10 @@ struct Cli {
     /// Don't preserve holes in sparse files.
     #[arg(long)]
     no_sparse: bool,
+    /// Don't clone data that source files share (reflinks) in the
+    /// destination: write each file's data separately.
+    #[arg(long)]
+    no_clone: bool,
 
     // rsync options that are accepted for compatibility; their behaviour is
     // always on.
@@ -157,6 +161,7 @@ struct Config {
     hard_links: Option<bool>,
     xattrs: Option<bool>,
     sparse: Option<bool>,
+    clone: Option<bool>,
     progress: Option<bool>,
     /// Excludes for every pair.
     #[serde(default)]
@@ -325,6 +330,7 @@ fn run() -> Result<i32> {
         owner: root,
         inplace_min,
         drop_cache: cli.drop_cache || cfg.drop_cache.unwrap_or(false),
+        clone: !cli.no_clone && cfg.clone.unwrap_or(true),
     };
     let rescan = cli.rescan.or(cfg.rescan).unwrap_or(6.0);
     let set = Settings {

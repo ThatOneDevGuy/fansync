@@ -60,6 +60,7 @@ fi
 if want btrfs; then
 section "btrfs subvolumes"
 tests/btrfs-test.sh > /tmp/b.out 2>&1; grep -v "^ok" /tmp/b.out; result $(grep -c "^FAIL" /tmp/b.out) "btrfs-test: $(grep -c '^ok' /tmp/b.out) ok"
+tests/clone-test.sh > /tmp/c.out 2>&1; grep -v "^ok" /tmp/c.out; result $(grep -c "^FAIL" /tmp/c.out) "clone-test: $(grep -c '^ok' /tmp/c.out) ok"
 fi
 
 if want drives; then
@@ -77,6 +78,9 @@ if want fuzz; then
 section "random concurrent changes while watching (ext4)"
 SRCFS=ext4 tests/fuzz-watch.sh "${FUZZ_ROUNDS:-20}" 8000 > /tmp/f.out 2>&1; grep -v "^ok" /tmp/f.out | head -20
 result $(grep -c "^FAIL" /tmp/f.out) "fuzz: $(grep -c '^ok' /tmp/f.out) rounds exact"
+section "random concurrent changes while watching, btrfs to btrfs (data cloned)"
+SRCFS=btrfs DSTFS=btrfs tests/fuzz-watch.sh "${FUZZ_ROUNDS:-20}" 8000 > /tmp/f2.out 2>&1; grep -v "^ok" /tmp/f2.out | head -20
+result $(grep -c "^FAIL" /tmp/f2.out) "fuzz (btrfs, cloning): $(grep -c '^ok' /tmp/f2.out) rounds exact"
 fi
 
 echo; [[ $fail == 0 ]] && echo "ALL PASSED" || echo "SOME FAILED"

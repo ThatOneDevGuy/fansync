@@ -65,6 +65,7 @@ max_delay = 30          # ...but never wait longer than this
 interval = 10           # minutes between passes for sources that can't be watched
 link_delay = 300        # backstop: full pass for hard links whose other names weren't found (not on btrfs)
 inplace_min = "32M"     # update existing files at least this big in place
+clone = true            # share data in the destination that the source shares (btrfs source)
 status_file = "/run/backup.status"
 exit_on_error = true    # stop when the destination fails, instead of retrying
 exclude = ["*.swp"]     # applied to every pair, before the pair's own rules
@@ -127,6 +128,18 @@ seconds (at most `max_delay`).
   local-copy default rewrites the whole file. This means far fewer writes for
   VM images, databases and growing logs, and on a copy-on-write destination
   (btrfs) unchanged extents stay shared with snapshots.
+- Data that files share in the source stays shared in the destination. On
+  btrfs, copies made with reflinks (`cp`, uv installing into virtualenvs,
+  Python's and Rust's file copies) share their data instead of storing it
+  again. When a new file shares data with another file of the pair whose copy
+  is up to date, fansync clones that data from the other copy
+  (`FICLONERANGE`) instead of writing it, then compares the result with the
+  source and rewrites whatever differs, so a copy that changed since can
+  never make a file wrong. Only files in the pair count, not snapshots or
+  excluded files. The other files are found through btrfs's back references
+  (`BTRFS_IOC_LOGICAL_INO_V2`, root only), so nothing is kept in memory.
+  Needs a btrfs source and a destination that can clone (btrfs, XFS);
+  `--no-clone` turns it off.
 - Renames are mirrored: renaming a 100 GB directory renames it in the
   destination instead of copying it again (needs `FAN_RENAME`, Linux 5.17+).
 - New files are written with `O_TMPFILE`, so a crash never leaves temporary
@@ -294,8 +307,8 @@ unshare -Urm tests/fuzz-watch.sh  # random concurrent changes while watching, th
 unshare -Urm tests/safety-test.sh # unmounted/empty source, mounts in the destination, ...
 unshare -Urm tests/queue-limit-test.sh  # bursts beyond the queue limit: merged, no full pass
 tests/mktree.py DIR && fansync --once SRC/ DST/ && tests/treecmp.py SRC DST
-tests/vm.sh tests/vm-tests.sh     # all of it as real root in a QEMU VM, plus ext4, btrfs subvolumes
-                                  # and failing drives (device-mapper)
+tests/vm.sh tests/vm-tests.sh     # all of it as real root in a QEMU VM, plus ext4, btrfs subvolumes,
+                                  # reflinks cloned btrfs to btrfs, and failing drives (device-mapper)
 tests/vm.sh tests/memory-soak.sh  # memory over many full passes with nonstop changes (BULK=N for size)
 tests/vm.sh tests/event-burst-test.sh  # memory and sync delay under a flood of file events
 ```
